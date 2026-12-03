@@ -1,4 +1,4 @@
-# UConsulting Network
+# UConnect
 
 A networking tracker for UConsulting members at UCLA: prep briefs and questions for every coffee chat, follow-up emails, check-in reminders, a personal network map, goals, a shared alumni directory, "who knows whom" across the club, and an officer dashboard.
 
