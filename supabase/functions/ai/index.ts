@@ -1,4 +1,4 @@
-// UConsulting Network: AI server function (Supabase Edge Function "ai")
+// UConnect: AI server function (Supabase Edge Function "ai")
 // Checks the caller is on the member list, enforces a monthly cap,
 // then asks Claude (with web search for briefs) and returns JSON.
 import { createClient } from "npm:@supabase/supabase-js@2.45.4";
@@ -63,7 +63,7 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json({ error: "Use POST" }, 405);
   try {
-    const key = Deno.env.get("ANTHROPIC_API_KEY");
+    const key = (Deno.env.get("ANTHROPIC_API_KEY") ?? Deno.env.get("API_KEY") ?? "").trim().replace(/^["']|["']$/g, "");
     if (!key) return json({ error: "The club's AI key isn't set up yet. Ask an officer." }, 503);
     const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
     const token = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
@@ -93,15 +93,18 @@ Deno.serve(async (req) => {
     let assistant: any[] = [];
     let resp: any = null;
     let searches = 0;
+    const authHeaders = [{ "x-api-key": key }, { "authorization": "Bearer " + key }];
+    let authMode = 0;
     for (let i = 0; i < 4; i++) {
       const messages: any[] = [{ role: "user", content: prompt }];
       if (assistant.length) messages.push({ role: "assistant", content: assistant });
       const r = await fetch("https://api.anthropic.com/v1/messages", {
         method: "POST",
-        headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+        headers: { ...authHeaders[authMode], "anthropic-version": "2023-06-01", "content-type": "application/json" },
         body: JSON.stringify({ model: MODEL, max_tokens: 4000, messages, ...(tools ? { tools } : {}) }),
       });
       resp = await r.json();
+      if (r.status === 401 && authMode === 0) { authMode = 1; i--; continue; }
       if (!r.ok) return json({ error: "The AI service returned an error: " + (resp?.error?.message ?? r.status) }, 502);
       searches += resp?.usage?.server_tool_use?.web_search_requests ?? 0;
       assistant = assistant.concat(resp.content ?? []);
