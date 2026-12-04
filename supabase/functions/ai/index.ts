@@ -12,6 +12,7 @@ const json = (b: unknown, status = 200) =>
   new Response(JSON.stringify(b), { status, headers: { ...cors, "Content-Type": "application/json" } });
 
 const MODEL = Deno.env.get("ANTHROPIC_MODEL") ?? "claude-sonnet-5-5";
+const ECONOMY_MODEL = Deno.env.get("ECONOMY_MODEL") ?? "claude-haiku-5-5";
 const CAP = Number(Deno.env.get("MONTHLY_BRIEF_CAP") ?? "30");
 const ECAP = CAP * 3;
 const TYPES: Record<string, string> = { alum: "Alumni / professional", client: "Client / project", biz: "Business owner", other: "Other" };
@@ -84,6 +85,8 @@ Deno.serve(async (req) => {
     if (kind === "email" && used.emails >= ECAP)
       return json({ error: `You've used all ${ECAP} email drafts for this month.`, used: used.briefs, cap: CAP }, 429);
 
+    const { data: ms } = await admin.from("app_settings").select("value").eq("key", "model").maybeSingle();
+    let model = ms?.value === "economy" ? ECONOMY_MODEL : MODEL;
     const prompt = kind === "brief" ? briefPrompt(body) : emailPrompt(body);
     const tools = kind === "brief"
       ? [{ type: "web_search_20250305", name: "web_search", max_uses: 3,
@@ -101,11 +104,12 @@ Deno.serve(async (req) => {
       const r = await fetch("https://api.anthropic.com/v1/messages", {
         method: "POST",
         headers: { ...authHeaders[authMode], "anthropic-version": "2023-06-01", "content-type": "application/json" },
-        body: JSON.stringify({ model: MODEL, max_tokens: 4000, messages, ...(tools ? { tools } : {}) }),
+        body: JSON.stringify({ model, max_tokens: 4000, messages, ...(tools ? { tools } : {}) }),
       });
       resp = await r.json();
       if (r.status === 401 && authMode === 0) { authMode = 1; i--; continue; }
-      if (!r.ok) return json({ error: "The AI service returned an error: " + (resp?.error?.message ?? r.status) + (r.status === 401 ? ` (saved key looks like ${key.slice(0, 14)}...${key.slice(-4)}, ${key.length} characters)` : "") }, 502);
+      if (!r.ok && r.status === 400 && model !== MODEL && !assistant.length) { model = MODEL; i--; continue; }
+      if (!r.ok) return json({ error: "The AI service returned an error: " + (resp?.error?.message ?? r.status) }, 502);
       searches += resp?.usage?.server_tool_use?.web_search_requests ?? 0;
       assistant = assistant.concat(resp.content ?? []);
       if (resp.stop_reason !== "pause_turn") break;
@@ -123,7 +127,7 @@ Deno.serve(async (req) => {
 
     const next = { user_id: user.id, month, briefs: used.briefs + (kind === "brief" ? 1 : 0), emails: used.emails + (kind === "email" ? 1 : 0) };
     await admin.from("usage").upsert(next);
-    return json({ result, sources: sources.slice(0, 8), searches, used: next.briefs, cap: CAP });
+    return json({ result, sources: sources.slice(0, 8), searches, used: next.briefs, cap: CAP, model });
   } catch (e) {
     return json({ error: "Something went wrong on the server: " + String((e as Error)?.message ?? e).slice(0, 200) }, 500);
   }
