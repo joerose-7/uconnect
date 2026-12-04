@@ -25,7 +25,8 @@ const rel = s => { const n = daysBetween(today(), s); return n === 0 ? 'Today' :
 
 /* ---------- state ---------- */
 let sb = null, me = {user:null, email:'', name:'', first:'', role:'member'};
-let contacts = {}, settings = {about:'', goals:[]}, links = [], alumni = [], members = [], usage = {briefs:0, cap:CFG.cap || 30}, stats = null;
+let contacts = {}, settings = {about:'', goals:[]}, links = [], alumni = [], members = [], intros = [], appSettings = {model:'standard'}, usage = {briefs:0, cap:CFG.cap || 30}, stats = null;
+const plural = (n, one, many) => n + ' ' + (n === 1 ? one : (many || one + 's'));
 const S = {view:(location.hash || '#today').slice(1), sel:null, filter:'all', q:'', goalFilter:'', cq:'', fq:''};
 if (!VIEWS.includes(S.view)) S.view = 'today';
 const queue = {};
@@ -64,13 +65,15 @@ async function start(session) {
 }
 const month = () => new Date().toISOString().slice(0, 7);
 async function loadAll() {
-  const [c, p, l, a, mb, u] = await Promise.all([
+  const [c, p, l, a, mb, u, ir, st] = await Promise.all([
     sb.from('contacts').select('id,data,shared'),
     sb.from('profiles').select('*').eq('user_id', me.user.id).maybeSingle(),
     sb.from('shared_links').select('*'),
     sb.from('alumni').select('*').order('name'),
     sb.from('members').select('email,name,role').order('email'),
     sb.from('usage').select('briefs').eq('user_id', me.user.id).eq('month', month()).maybeSingle(),
+    sb.from('intro_requests').select('*').order('created_at', {ascending:false}),
+    sb.from('app_settings').select('key,value'),
   ]);
   if (c.error) toast("Couldn't load your contacts: " + c.error.message);
   contacts = {}; (c.data || []).forEach(r => { contacts[r.id] = {...(r.data || {}), id:r.id, shared:!!r.shared}; });
@@ -78,10 +81,11 @@ async function loadAll() {
   else await sb.from('profiles').upsert({user_id:me.user.id, email:me.email, display_name:me.name, about:'', goals:[]});
   links = l.data || []; alumni = a.data || []; members = mb.data || [];
   usage.briefs = (u.data && u.data.briefs) || 0;
+  intros = ir.data || []; (st.data || []).forEach(r => { appSettings[r.key] = r.value; });
 }
 async function reloadClub() {
-  const [l, a, mb] = await Promise.all([sb.from('shared_links').select('*'), sb.from('alumni').select('*').order('name'), sb.from('members').select('email,name,role').order('email')]);
-  links = l.data || links; alumni = a.data || alumni; members = mb.data || members; render();
+  const [l, a, mb, ir] = await Promise.all([sb.from('shared_links').select('*'), sb.from('alumni').select('*').order('name'), sb.from('members').select('email,name,role').order('email'), sb.from('intro_requests').select('*').order('created_at', {ascending:false})]);
+  links = l.data || links; alumni = a.data || alumni; members = mb.data || members; intros = ir.data || intros; render();
 }
 
 /* ---------- saving ---------- */
@@ -102,6 +106,10 @@ function writeDoc(id, obj) {
   queue[id] = p; return p;
 }
 function mutate(id, fn) { const c = JSON.parse(JSON.stringify(contacts[id] || {})); fn(c); c.updatedAt = Date.now(); contacts[id] = {...c, id}; render(); return writeDoc(id, contacts[id]); }
+function quietSave(id, k, v) {
+  if (!contacts[id] || (contacts[id][k] || '') === v || (k === 'name' && !v)) return;
+  contacts[id] = {...contacts[id], [k]:v, updatedAt:Date.now()}; setStatus('Saving…'); writeDoc(id, contacts[id]);
+}
 async function saveSettings() { render(); const { error } = await sb.from('profiles').upsert({user_id:me.user.id, email:me.email, display_name:me.name, about:settings.about, goals:settings.goals, updated_at:new Date().toISOString()}); if (error) toast("Couldn't save: " + error.message); }
 async function removeContact(id) { delete contacts[id]; links = links.filter(x => x.contact_id !== id); render(); const { error } = await sb.from('contacts').delete().eq('id', id); if (error) toast("Couldn't delete: " + error.message); }
 
@@ -120,6 +128,7 @@ function health(c) {
 const goalName = id => (settings.goals.find(g => g.id === id) || {}).name || '';
 const hchip = c => { const h = health(c); return `<span class="chip" title="Relationship score ${h.s}/100"><span class="dot h-${h.k}"></span>${esc(h.l)}</span>`; };
 const tchip = t => `<span class="chip"><span class="dot t-${esc(TYPES[t] ? t : 'other')}"></span>${esc(TYPES[t] || TYPES.other)}</span>`;
+const pendingForMe = () => intros.filter(r => r.owner === me.user.id && r.status === 'pending');
 const firmKey = s => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const knowsAt = co => { const k = firmKey(co); return k ? links.filter(l => firmKey(l.company) === k) : []; };
 
@@ -130,7 +139,8 @@ function gcalLink(o) {
   const e = endOf(o); const dates = o.allDay ? stamp(o.date) + '/' + stamp(addDays(o.date, 1)) : stamp(o.date, o.time || '09:00') + '/' + stamp(e.date, e.time);
   return 'https://calendar.google.com/calendar/render?action=TEMPLATE&text=' + enc(o.summary) + '&dates=' + dates + (o.allDay ? '' : '&ctz=' + enc(TZ)) + '&details=' + enc(String(o.description || '').slice(0, 1500)) + (o.location ? '&location=' + enc(o.location) : '') + (o.invite && o.email ? '&add=' + enc(o.email) : '');
 }
-const gmailLink = (to, su, body) => 'https://mail.google.com/mail/?view=cm&fs=1&to=' + enc(to || '') + '&su=' + enc(su || '') + '&body=' + enc(String(body || '').slice(0, 1800));
+const gmailLink = (to, su, body, cc) => 'https://mail.google.com/mail/?view=cm&fs=1&to=' + enc(to || '') + (cc ? '&cc=' + enc(cc) : '') + '&su=' + enc(su || '') + '&body=' + enc(String(body || '').slice(0, 1800));
+const calSearch = c => 'https://calendar.google.com/calendar/r/search?q=' + enc('Coffee chat: ' + c.name);
 const searchLinks = (name, co) => { const q = [name, co].filter(Boolean).join(' '); return {li:'https://www.linkedin.com/search/results/people/?keywords=' + enc(q), g:'https://www.google.com/search?q=' + enc('"' + (name || '') + '" ' + (co || '') + ' linkedin')}; };
 function briefText(c) {
   const b = c.brief || {}; const L = [];
@@ -176,6 +186,7 @@ function render() {
   if (!me.user || document.body.classList.contains('out')) return;
   document.querySelectorAll('.nav[data-v]').forEach(a => a.classList.toggle('on', a.dataset.v === S.view && !S.sel));
   $('#nPeople').textContent = Object.keys(contacts).length || '';
+  const ni = $('#nIntro'); if (ni) ni.textContent = pendingForMe().length || '';
   $('#use').textContent = 'Briefs this month: ' + usage.briefs + ' of ' + usage.cap;
   const m = $('#main');
   const ae = document.activeElement, keep = ae && ae.id, pos = keep && ae.selectionStart;
@@ -192,9 +203,10 @@ function vToday() {
   const wk = up.filter(x => daysBetween(today(), x.m.date) <= 7).length;
   const openAsks = all.reduce((n, c) => n + (c.asks || []).filter(a => !a.done).length, 0);
   return `<h1>Who are you meeting?</h1><p class="sub">Type a name. You'll get a background brief, questions to ask and a calendar invite.</p>
+  ${pendingForMe().length ? `<div class="banner">${pendingForMe().length === 1 ? esc(pendingForMe()[0].requester_name || pendingForMe()[0].requester_email) + ' asked you for an intro to ' + esc(pendingForMe()[0].contact_name) + '.' : pendingForMe().length + ' members asked you for intros.'} <a class="btn sm" href="#club">Review</a></div>` : ''}
   ${!settings.about ? `<div class="banner">Add a few lines about yourself (year, major, interests) so briefs can find common ground. <button class="btn sm" data-act="settings">Add now</button></div>` : ''}
   <form class="quick" data-form="quick"><input id="qname" placeholder="e.g. Jane Doe, Bain & Company" autocomplete="off" aria-label="Name and company"><button class="btn pri">Add meeting</button></form>
-  ${all.length ? `<div class="stats"><span><b>${all.length}</b> contacts</span><span><b>${wk}</b> chats this week</span><span><b>${deb.length}</b> to debrief</span><span><b>${cold.length}</b> going cold</span><span><b>${openAsks}</b> open asks</span></div>` : ''}
+  ${all.length ? `<div class="stats"><span><b>${all.length}</b> ${all.length === 1 ? 'contact' : 'contacts'}</span><span><b>${wk}</b> ${wk === 1 ? 'chat' : 'chats'} this week</span><span><b>${deb.length}</b> to debrief</span><span><b>${cold.length}</b> going cold</span><span><b>${openAsks}</b> open ${openAsks === 1 ? 'ask' : 'asks'}</span></div>` : ''}
   <div class="grid2"><div>
    <section class="sec"><h2>Upcoming</h2>${up.length ? `<ul class="agenda">${up.slice(0, 12).map((x, i) => `<li class="${i === 0 ? 'next' : ''}"><div class="when"><div class="t">${esc(fmtT(x.m.time) || 'Any time')}</div><div class="d">${esc(fmtD(x.m.date))} · ${esc(rel(x.m.date))}</div></div><div><button class="who" data-act="open" data-id="${esc(x.c.id)}">${esc(x.c.name)}</button><div class="meta">${esc([x.c.role, x.c.company].filter(Boolean).join(', ') || TYPES[x.c.type] || '')}${x.m.location ? ' · ' + esc(x.m.location) : ''}</div></div><div>${x.c.briefStatus === 'ready' ? `<button class="btn sm" data-act="open" data-id="${esc(x.c.id)}">Open prep</button>` : x.c.briefStatus === 'researching' && Date.now() - (x.c.briefStarted || 0) < 180000 ? '<span class="chip"><span class="spin"></span> Researching</span>' : `<button class="btn sm" data-act="research" data-id="${esc(x.c.id)}">Build brief</button>`}</div></li>`).join('')}</ul>` : `<div class="empty">No chats scheduled. Add one above and it shows up here, with its prep brief one click away.</div>`}</section>
   </div><div>
@@ -206,7 +218,7 @@ function vPeople() {
   const q = S.q.toLowerCase();
   const rows = list().filter(c => (S.filter === 'all' || c.type === S.filter) && (!q || [c.name, c.company, c.role].join(' ').toLowerCase().includes(q)));
   return `<h1>People</h1><p class="sub">Everyone in your network, with how warm each relationship is. Only you can see this list.</p>
-  <div class="tools"><input id="psearch" placeholder="Search name, company, role" value="${esc(S.q)}" aria-label="Search"><div class="seg">${[['all', 'All'], ...Object.entries(TYPES)].map(([k, v]) => `<button data-act="filter" data-f="${k}" class="${S.filter === k ? 'on' : ''}">${esc(v)}</button>`).join('')}</div><button class="btn pri" data-act="add">Add meeting</button></div>
+  <div class="tools"><input id="psearch" placeholder="Search name, company, role" value="${esc(S.q)}" aria-label="Search"><div class="seg">${[['all', 'All'], ...Object.entries(TYPES)].map(([k, v]) => `<button data-act="filter" data-f="${k}" class="${S.filter === k ? 'on' : ''}">${esc(v)}</button>`).join('')}</div><button class="btn pri" data-act="add">Add meeting</button><button class="btn" data-act="importli">Import LinkedIn</button><button class="btn" data-act="export">Download</button></div>
   ${rows.length ? `<table class="stack"><thead><tr><th>Name</th><th>Company</th><th>Type</th><th>Health</th><th>Last talked</th><th>Next chat</th><th>Shared</th></tr></thead><tbody>${rows.map(c => { const u = upcoming(c)[0]; return `<tr class="click" data-act="open" data-id="${esc(c.id)}"><td><strong>${esc(c.name)}</strong>${c.role ? `<div class="meta">${esc(c.role)}</div>` : ''}</td><td>${esc(c.company)}</td><td>${tchip(c.type)}</td><td>${hchip(c)}</td><td class="nowrap">${c.lastContact ? esc(rel(c.lastContact)) : '—'}</td><td class="nowrap">${u ? esc(fmtD(u.date)) : '—'}</td><td>${c.shared ? 'With club' : ''}</td></tr>`; }).join('')}</tbody></table>` : `<div class="empty">${Object.keys(contacts).length ? 'No one matches that search.' : 'No contacts yet. Add your first meeting to start your network.'}</div>`}`;
 }
 function vBrief(c) {
@@ -240,7 +252,7 @@ function vPerson(c) {
   const others = list().filter(x => x.id !== c.id);
   const mates = knowsAt(c.company).filter(l => l.owner !== me.user.id);
   return `<button class="btn sm ghost back" data-act="back">← Back</button>
-  <div class="phead"><div><h1>${esc(c.name)}</h1><div class="meta" style="font-size:16px">${esc([c.role, c.company].filter(Boolean).join(' at '))}</div>
+  <div class="phead"><div><h1 id="ph-name">${esc(c.name)}</h1><div class="meta" id="ph-sub" style="font-size:16px">${esc([c.role, c.company].filter(Boolean).join(' at '))}</div>
    <div class="tags" style="margin-top:10px">${tchip(c.type)} ${hchip(c)} ${https(c.linkedin) ? `<a class="chip" href="${esc(https(c.linkedin))}" target="_blank" rel="noopener">LinkedIn ↗</a>` : ''} ${c.email ? `<span class="chip">${esc(c.email)}</span>` : ''}</div></div>
    <div class="acts"><button class="btn" data-act="research" data-id="${esc(c.id)}" ${c.briefStatus === 'researching' && Date.now() - (c.briefStarted || 0) < 180000 ? 'disabled' : ''}>${c.brief ? 'Regenerate brief' : 'Build brief'}</button><button class="btn pri" data-act="add" data-id="${esc(c.id)}">Schedule chat</button></div></div>
   ${mates.length ? `<div class="banner">${mates.length === 1 ? esc(mates[0].owner_name || mates[0].owner_email) + ' also knows someone' : mates.length + ' club members know people'} at ${esc(c.company)}. <a href="#club" data-act="firm" data-f="${esc(c.company)}">See who</a></div>` : ''}
@@ -248,7 +260,7 @@ function vPerson(c) {
    <section class="sec"><h2>Background</h2>${vBrief(c)}</section>
   </div><div>
    <section class="sec"><h2>Questions to ask</h2>${c.qs && c.qs.length ? `<ul class="qs">${c.qs.map((q, i) => `<li class="${q.done ? 'done' : ''}"><input type="checkbox" data-act="qdone" data-id="${esc(c.id)}" data-i="${i}" ${q.done ? 'checked' : ''} aria-label="Asked"><div><div class="q">${esc(q.q)}</div>${q.why ? `<div class="why">${esc(q.why)}</div>` : ''}</div></li>`).join('')}</ul><div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" data-act="copyq" data-id="${esc(c.id)}">Copy questions</button><button class="btn sm ghost" data-act="addq" data-id="${esc(c.id)}">+ Add my own</button></div>` : '<div class="empty">Questions appear here with the brief.</div>'}</section>
-   <section class="sec"><h2>Chats</h2>${ms.length ? `<ul class="mini">${ms.map(m => `<li><span><strong>${esc(fmtD(m.date))}</strong> ${esc(fmtT(m.time))}<br><span class="meta">${m.status === 'done' ? 'Done' + (m.debrief ? ' · ' + esc(m.debrief.slice(0, 80)) + (m.debrief.length > 80 ? '…' : '') : '') : mDate(m) < new Date() ? 'Needs debrief' : 'Scheduled'}</span></span><span class="inline" style="flex:none">${m.status !== 'done' && mDate(m) >= new Date() ? `<a class="btn sm" href="${esc(gcalLink(meetEvent(c, m)))}" target="_blank" rel="noopener">Add to Google Calendar ↗</a>` : ''}${m.status !== 'done' && mDate(m) < new Date() ? `<button class="btn sm pri" data-act="debrief" data-id="${esc(c.id)}" data-m="${esc(m.id)}">Debrief</button>` : ''}</span></li>`).join('')}</ul>` : '<div class="empty">No chats yet.</div>'}
+   <section class="sec"><h2>Chats</h2>${ms.length ? `<ul class="mini">${ms.map(m => `<li><span><strong>${esc(fmtD(m.date))}</strong> ${esc(fmtT(m.time))}<br><span class="meta">${m.status === 'done' ? 'Done' + (m.debrief ? ' · ' + esc(m.debrief.slice(0, 80)) + (m.debrief.length > 80 ? '…' : '') : '') : mDate(m) < new Date() ? 'Needs debrief' : 'Scheduled'}</span></span><span style="display:flex;gap:6px;align-items:center;flex:none;flex-wrap:wrap;justify-content:flex-end">${m.status !== 'done' && mDate(m) >= new Date() ? `<a class="btn sm" href="${esc(gcalLink(meetEvent(c, m)))}" target="_blank" rel="noopener">Add to Google Calendar ↗</a>` : ''}${m.status !== 'done' && mDate(m) < new Date() ? `<button class="btn sm pri" data-act="debrief" data-id="${esc(c.id)}" data-m="${esc(m.id)}">Debrief</button>` : ''}<button class="btn sm ghost" data-act="medit" data-id="${esc(c.id)}" data-m="${esc(m.id)}">Edit</button></span></li>`).join('')}</ul>` : '<div class="empty">No chats yet.</div>'}
     ${c.pendingReminder ? `<div class="banner" style="margin-top:10px">Check-in reminder for ${esc(fmtD(c.pendingReminder))}: <a class="btn sm" href="${esc(gcalLink({summary:'Check in with ' + c.name, date:c.pendingReminder, allDay:true, description:'Reach out to ' + c.name + (c.company ? ' (' + c.company + ')' : '') + '.\n\n' + SITE}))}" target="_blank" rel="noopener">Add to Google Calendar ↗</a> <button class="btn sm ghost" data-act="remdone" data-id="${esc(c.id)}">Done</button></div>` : ''}
     <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" data-act="thanks" data-id="${esc(c.id)}">Draft thank-you</button><button class="btn sm" data-act="checkin" data-id="${esc(c.id)}">Draft check-in</button><button class="btn sm ghost" data-act="logtouch" data-id="${esc(c.id)}">Log a quick touchpoint</button></div></section>
    <section class="sec"><h2>Asks and referrals</h2>${(c.asks || []).map((a, i) => `<div class="ask ${a.done ? 'done' : ''}"><input type="checkbox" style="width:20px;height:20px;min-height:0" data-act="askdone" data-id="${esc(c.id)}" data-i="${i}" ${a.done ? 'checked' : ''} aria-label="Done"><span class="tx"><span class="chip">${esc(a.type)}</span> ${esc(a.text)}</span><button class="btn sm ghost" data-act="askdel" data-id="${esc(c.id)}" data-i="${i}" aria-label="Remove">✕</button></div>`).join('')}
@@ -256,7 +268,8 @@ function vPerson(c) {
    <section class="sec"><h2>Details</h2>
     <label class="check card" style="margin-bottom:14px"><input type="checkbox" data-act="share" data-id="${esc(c.id)}" ${c.shared ? 'checked' : ''}> <span>Share with the club<br><span class="hint">Other members see only that you know ${esc(c.name)}, plus their firm and role, so they can ask you for an intro. Notes and briefs stay private.</span></span></label>
     <div class="field"><label for="notes">My notes</label><textarea id="notes" data-blur="notes" data-id="${esc(c.id)}" placeholder="How you met, what they care about, personal details to remember">${esc(c.notes)}</textarea></div>
-    <div class="row"><div class="field"><label for="pco">Company</label><input id="pco" data-blur="company" data-id="${esc(c.id)}" value="${esc(c.company)}"></div><div class="field"><label for="prole">Role</label><input id="prole" data-blur="role" data-id="${esc(c.id)}" value="${esc(c.role)}"></div></div>
+    <div class="row"><div class="field"><label for="pnm">Name</label><input id="pnm" data-blur="name" data-id="${esc(c.id)}" value="${esc(c.name)}"></div><div class="field"><label for="pco">Company</label><input id="pco" data-blur="company" data-id="${esc(c.id)}" value="${esc(c.company)}"></div><div class="field"><label for="prole">Role</label><input id="prole" data-blur="role" data-id="${esc(c.id)}" value="${esc(c.role)}"></div></div>
+    <p class="hint" style="margin-top:-6px">Changes save automatically as you type.</p>
     <div class="field"><label>Goals</label><div class="tags">${settings.goals.length ? settings.goals.map(g => `<button class="tag ${(c.goals || []).includes(g.id) ? 'on' : ''}" data-act="tg" data-id="${esc(c.id)}" data-g="${esc(g.id)}">${esc(g.name)}</button>`).join('') : '<span class="hint">Create goals on the Goals page to tag people.</span>'}</div></div>
     <div class="row"><div class="field"><label for="intro">Introduced by</label><select id="intro" data-chg="introducedBy" data-id="${esc(c.id)}"><option value="">No one / met directly</option>${others.map(o => `<option value="${esc(o.id)}" ${c.introducedBy === o.id ? 'selected' : ''}>${esc(o.name)}</option>`).join('')}</select></div>
     <div class="field"><label for="cad">Check in every</label><select id="cad" data-chg="cadence" data-id="${esc(c.id)}">${[[14, '2 weeks'], [28, '4 weeks'], [42, '6 weeks'], [56, '8 weeks'], [84, '12 weeks'], [180, '6 months']].map(([d, l]) => `<option value="${d}" ${(c.cadence || 42) == d ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
@@ -274,34 +287,34 @@ function vGoals() {
    ${ppl.length ? `<div class="tags">${ppl.map(c => `<button class="tag" data-act="open" data-id="${esc(c.id)}"><span class="dot h-${health(c).k}"></span> ${esc(c.name)}${c.company ? ' · ' + esc(c.company) : ''}</button>`).join('')}</div>` : '<p class="hint">No one tagged yet. Open a contact and tap this goal under Details.</p>'}
    ${open.length ? `<h3>Open asks</h3><ul class="mini">${open.map(x => `<li><span><span class="chip">${esc(x.a.type)}</span> ${esc(x.a.text)} <span class="meta">· ${esc(x.c.name)}</span></span></li>`).join('')}</ul>` : ''}</article>`; }).join('') : '<div class="empty">No goals yet. Add one, like an internship target or a client to land.</div>'}`;
 }
-function vNetwork() {
-  return `<h1>Network map</h1><p class="sub">You in the middle. Lines show who introduced you to whom; bigger dots mean more chats.</p>
-  <div class="tools"><select id="gfilter" aria-label="Highlight goal" style="max-width:280px"><option value="">Highlight a goal…</option>${settings.goals.map(g => `<option value="${esc(g.id)}" ${S.goalFilter === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select></div>
-  <div class="fig" id="fig"><svg id="graph" role="img" aria-label="Network map of your contacts"></svg></div>
-  <div class="legend">${Object.entries(TYPES).map(([k, v]) => `<span><span class="dot t-${k}" style="width:11px;height:11px"></span>${esc(v)}</span>`).join('')}<span>Ring colour: <span class="dot h-warm"></span>warm <span class="dot h-cooling"></span>cooling <span class="dot h-cold"></span>cold</span></div>`;
-}
 function vClub() {
   const q = S.cq.toLowerCase(), fq = firmKey(S.fq);
   const al = alumni.filter(a => !q || [a.name, a.company, a.role, a.grad_year].join(' ').toLowerCase().includes(q));
   const groups = {}; links.forEach(l => { const k = firmKey(l.company) || '_'; (groups[k] = groups[k] || {name:l.company || 'No firm listed', items:[]}).items.push(l); });
   const firms = Object.entries(groups).filter(([k]) => !fq || k.includes(fq)).sort((a, b) => b[1].items.length - a[1].items.length);
   return `<h1>Club network</h1><p class="sub">The UConsulting alumni directory, and which members know someone at each firm.</p>
+  ${vIntros()}
   <section class="sec"><h2>Who knows whom</h2><p class="hint" style="margin-top:-6px">Built from contacts members chose to share. Ask the member for a warm intro instead of cold emailing.</p>
    <div class="tools"><input id="fsearch" placeholder="Search a firm, e.g. Deloitte" value="${esc(S.fq)}" aria-label="Search firms"></div>
-   ${firms.length ? firms.slice(0, 30).map(([k, g]) => `<div class="card"><strong>${esc(g.name)}</strong> <span class="meta">· ${g.items.length} ${g.items.length === 1 ? 'connection' : 'connections'}</span><ul class="mini">${g.items.map(l => { const mine = l.owner === me.user.id; const first = String(l.owner_name || l.owner_email).split(' ')[0]; return `<li><span>${mine ? 'You' : esc(l.owner_name || l.owner_email)} know${mine ? '' : 's'} <strong>${esc(l.name)}</strong>${l.role ? ', ' + esc(l.role) : ''}</span>${mine ? '' : `<a class="btn sm" target="_blank" rel="noopener" href="${esc(gmailLink(l.owner_email, 'Intro to ' + l.name + (l.company ? ' at ' + l.company : '') + '?', 'Hey ' + first + ',\n\nI saw on UConnect that you know ' + l.name + (l.company ? ' at ' + l.company : '') + '. I\'m interested in ' + (l.company || 'their work') + ' and would love a quick intro if you\'re comfortable with it.\n\nThanks!\n' + me.first))}">Ask ${esc(first)} for an intro ↗</a>`}</li>`; }).join('')}</ul></div>`).join('') : `<div class="empty">${links.length ? 'No members know someone at that firm yet.' : 'No shared connections yet. Open a contact and turn on "Share with the club" to add yours.'}</div>`}
+   ${firms.length ? firms.slice(0, 30).map(([k, g]) => `<div class="card"><strong>${esc(g.name)}</strong> <span class="meta">· ${g.items.length} ${g.items.length === 1 ? 'connection' : 'connections'}</span><ul class="mini">${g.items.map(l => { const mine = l.owner === me.user.id; const first = String(l.owner_name || l.owner_email).split(' ')[0]; return `<li><span>${mine ? 'You' : esc(l.owner_name || l.owner_email)} know${mine ? '' : 's'} <strong>${esc(l.name)}</strong>${l.role ? ', ' + esc(l.role) : ''}</span>${mine ? '' : (() => { const r = intros.find(x => x.requester === me.user.id && x.contact_id === l.contact_id && x.status !== 'declined'); return r ? `<span class="chip"><span class="dot ${r.status === 'pending' ? 'h-new' : 'h-warm'}"></span>${esc(ISTAT[r.status])}</span>` : `<button class="btn sm" data-act="introreq" data-c="${esc(l.contact_id)}">Ask ${esc(first)} for an intro</button>`; })()}</li>`; }).join('')}</ul></div>`).join('') : `<div class="empty">${links.length ? 'No members know someone at that firm yet.' : 'No shared connections yet. Open a contact and turn on "Share with the club" to add yours.'}</div>`}
   </section>
   <section class="sec"><h2>Alumni directory</h2>
-   <div class="tools"><input id="csearch" placeholder="Search alumni, firm, class year" value="${esc(S.cq)}" aria-label="Search alumni"><button class="btn pri" data-act="alumadd">Add an alum</button></div>
+   <div class="tools"><input id="csearch" placeholder="Search alumni, firm, class year" value="${esc(S.cq)}" aria-label="Search alumni"><button class="btn pri" data-act="alumadd">Add an alum</button>${me.role === 'officer' ? '<button class="btn" data-act="alumimport">Import spreadsheet</button>' : ''}</div>
    ${al.length ? `<table class="stack"><thead><tr><th>Name</th><th>Firm</th><th>Role</th><th>Class</th><th>Members who know someone there</th><th></th></tr></thead><tbody>${al.map(a => { const n = knowsAt(a.company).length; const canEdit = a.added_by === me.user.id || me.role === 'officer'; return `<tr><td><strong>${esc(a.name)}</strong>${https(a.linkedin) ? ` <a href="${esc(https(a.linkedin))}" target="_blank" rel="noopener" class="meta">LinkedIn ↗</a>` : ''}</td><td>${esc(a.company)}</td><td>${esc(a.role)}</td><td>${esc(a.grad_year)}</td><td>${n ? `<a href="#club" data-act="firm" data-f="${esc(a.company)}">${n}</a>` : '—'}</td><td class="nowrap"><button class="btn sm" data-act="alumnet" data-a="${esc(a.id)}">Add to my network</button>${canEdit ? ` <button class="btn sm ghost" data-act="alumedit" data-a="${esc(a.id)}">Edit</button>` : ''}</td></tr>`; }).join('')}</tbody></table>` : `<div class="empty">${alumni.length ? 'No alumni match that search.' : 'No alumni yet. Add the alums you know about so every member can find them.'}</div>`}
   </section>`;
 }
 function vOfficers() {
   const st = stats || [];
-  const tot = st.reduce((t, r) => ({contacts:t.contacts + r.contacts, chats:t.chats + r.chats_done, briefs:t.briefs + r.briefs_this_month, active:t.active + (r.last_active && (Date.now() - new Date(r.last_active)) < 30 * 864e5 ? 1 : 0)}), {contacts:0, chats:0, briefs:0, active:0});
+  const tot = st.reduce((t, r) => ({contacts:t.contacts + r.contacts, chats:t.chats + r.chats_done, briefs:t.briefs + r.briefs_this_month, intros:t.intros + (r.intros_made || 0), active:t.active + (r.last_active && (Date.now() - new Date(r.last_active)) < 30 * 864e5 ? 1 : 0)}), {contacts:0, chats:0, briefs:0, intros:0, active:0});
   return `<h1>Officer dashboard</h1><p class="sub">Club-wide activity. Counts only: members' notes, briefs and contact names stay private.</p>
-  ${stats ? `<div class="stats" style="margin-top:0"><span><b>${members.length}</b> members</span><span><b>${tot.active}</b> active in the last 30 days</span><span><b>${tot.chats}</b> chats logged</span><span><b>${tot.contacts}</b> contacts</span><span><b>${tot.briefs}</b> briefs this month</span><span><b>${alumni.length}</b> alumni in directory</span></div>
-  <table class="stack"><thead><tr><th>Member</th><th>Signed in</th><th>Contacts</th><th>Shared</th><th>Firms</th><th>Chats done</th><th>Upcoming</th><th>Briefs (month)</th><th>Last active</th></tr></thead><tbody>${st.map(r => `<tr><td><strong>${esc(r.name || r.email)}</strong><div class="meta">${esc(r.email)}${r.role === 'officer' ? ' · officer' : ''}</div></td><td>${r.signed_in ? 'Yes' : 'Not yet'}</td><td>${r.contacts}</td><td>${r.shared}</td><td>${r.firms}</td><td>${r.chats_done}</td><td>${r.chats_upcoming}</td><td>${r.briefs_this_month} / ${usage.cap}</td><td class="nowrap">${r.last_active ? esc(new Date(r.last_active).toLocaleDateString()) : '—'}</td></tr>`).join('')}</tbody></table>` : '<p><span class="spin"></span> Loading club stats…</p>'}
-  <section class="sec" style="margin-top:34px"><h2>Member list</h2><p class="hint" style="margin-top:-6px">Only these emails can sign in. Use the email each member signs in to Google with.</p>
+  ${stats ? `<div class="stats" style="margin-top:0"><span><b>${members.length}</b> members</span><span><b>${tot.active}</b> active in the last 30 days</span><span><b>${tot.chats}</b> chats logged</span><span><b>${tot.contacts}</b> contacts</span><span><b>${tot.briefs}</b> briefs this month</span><span><b>${tot.intros}</b> intros made</span><span><b>${alumni.length}</b> alumni in directory</span></div>
+  <table class="stack"><thead><tr><th>Member</th><th>Signed in</th><th>Contacts</th><th>Shared</th><th>Firms</th><th>Chats done</th><th>Upcoming</th><th>Briefs (month)</th><th>Intros made</th><th>Last active</th></tr></thead><tbody>${st.map(r => `<tr><td><strong>${esc(r.name || r.email)}</strong>${r.name || r.role === 'officer' ? `<div class="meta">${r.name ? esc(r.email) : ''}${r.name && r.role === 'officer' ? ' · ' : ''}${r.role === 'officer' ? 'officer' : ''}</div>` : ''}</td><td>${r.signed_in ? 'Yes' : 'Not yet'}</td><td>${r.contacts}</td><td>${r.shared}</td><td>${r.firms}</td><td>${r.chats_done}</td><td>${r.chats_upcoming}</td><td>${r.briefs_this_month} / ${usage.cap}</td><td>${r.intros_made || 0}</td><td class="nowrap">${r.last_active ? esc(new Date(r.last_active).toLocaleDateString()) : '—'}</td></tr>`).join('')}</tbody></table>` : '<p><span class="spin"></span> Loading club stats…</p>'}
+  <section class="sec" style="margin-top:34px"><h2>AI quality</h2><p class="hint" style="margin-top:-6px">Applies to every member's briefs and email drafts.</p>
+   <div class="cols-ai">
+    <label class="card check ${appSettings.model !== 'economy' ? 'picked' : ''}"><input type="radio" name="model" value="standard" data-chg="model" ${appSettings.model !== 'economy' ? 'checked' : ''}> <span><strong>Standard</strong><br><span class="hint">Most polished briefs and questions. Roughly 5–15¢ per brief.</span></span></label>
+    <label class="card check ${appSettings.model === 'economy' ? 'picked' : ''}"><input type="radio" name="model" value="economy" data-chg="model" ${appSettings.model === 'economy' ? 'checked' : ''}> <span><strong>Economy</strong><br><span class="hint">A smaller, faster model at about a third of the writing cost. Briefs are shorter and less polished. Web search fees stay the same.</span></span></label>
+   </div></section>
+  <section class="sec"><h2>Member list</h2><p class="hint" style="margin-top:-6px">Only these emails can sign in. Use the email each member signs in to Google with.</p>
    <form data-form="members" class="card"><label for="memails">Add members (one email per line, or separated by commas)</label><textarea id="memails" name="emails" placeholder="bruin1@g.ucla.edu&#10;bruin2@g.ucla.edu"></textarea><div class="inline" style="margin-top:10px"><select name="role" aria-label="Role" style="flex:0 1 200px"><option value="member">As members</option><option value="officer">As officers</option></select><button class="btn pri" style="flex:0 0 auto">Add to list</button></div></form>
    <table class="stack"><thead><tr><th>Email</th><th>Role</th><th></th></tr></thead><tbody>${members.map(m => `<tr><td>${esc(m.email)}</td><td><select data-chg="mrole" data-e="${esc(m.email)}" aria-label="Role" ${m.email === me.email ? 'disabled' : ''}><option value="member" ${m.role === 'member' ? 'selected' : ''}>Member</option><option value="officer" ${m.role === 'officer' ? 'selected' : ''}>Officer</option></select></td><td>${m.email === me.email ? '<span class="meta">You</span>' : `<button class="btn sm ghost" data-act="mdel" data-e="${esc(m.email)}">Remove</button>`}</td></tr>`).join('')}</tbody></table>
   </section>`;
@@ -311,30 +324,50 @@ async function loadStats() {
   if (error) { toast("Couldn't load stats: " + error.message); stats = []; } else stats = data || [];
   if (S.view === 'officers') render();
 }
+const mapPeople = () => { const all = list(); const introducers = new Set(all.map(c => c.introducedBy).filter(Boolean)); return all.filter(c => (c.meetings || []).length || c.introducedBy || introducers.has(c.id)); };
+function vNetwork() {
+  const shown = mapPeople().length, hidden = Object.keys(contacts).length - shown;
+  return `<h1>Network map</h1><p class="sub">You in the middle. Lines show who introduced you to whom; bigger dots mean more chats.</p>
+  <div class="tools"><select id="gfilter" aria-label="Highlight goal" style="max-width:280px"><option value="">Highlight a goal…</option>${settings.goals.map(g => `<option value="${esc(g.id)}" ${S.goalFilter === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>${hidden ? `<span class="hint">${plural(hidden, 'contact')} with no chats yet ${hidden === 1 ? 'isn’t' : 'aren’t'} shown.</span>` : ''}</div>
+  <div class="fig" id="fig"><svg id="graph" role="img" aria-label="Network map of your contacts"></svg></div>
+  <div class="legend">${Object.entries(TYPES).map(([k, v]) => `<span><span class="dot t-${k}" style="width:11px;height:11px"></span>${esc(v)}</span>`).join('')}<span>Ring colour: <span class="dot h-warm"></span>warm <span class="dot h-cooling"></span>cooling <span class="dot h-cold"></span>cold</span></div>`;
+}
 let graphRO = null;
 function mountGraph() {
   const s = $('#graph'); if (!s) return; if (graphRO) graphRO.disconnect();
   const draw = () => {
     const W = s.clientWidth, H = s.clientHeight; if (!W || !H) return;
-    const cs = list();
-    if (!cs.length) { s.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">Add contacts to see your network</text>`; return; }
-    const nodes = [{id:'me', x:W / 2, y:H / 2, fixed:true}]; const idx = {me:0}; const types = Object.keys(TYPES);
-    cs.forEach((c, i) => { const ti = Math.max(0, types.indexOf(c.type)); const ang = (ti / types.length) * Math.PI * 2 + (i * 0.7); idx[c.id] = nodes.length; nodes.push({id:c.id, c, x:W / 2 + Math.cos(ang) * Math.min(W, H) * .32, y:H / 2 + Math.sin(ang) * Math.min(W, H) * .32, r:7 + Math.min(10, (c.meetings || []).filter(m => m.status === 'done').length * 2.5)}); });
+    const cs = mapPeople().slice(0, 150);
+    if (!cs.length) { s.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">Your network appears here after your first chat</text>`; return; }
+    const cx = W / 2, cy = H / 2, n = cs.length;
+    const nodes = [{id:'me', x:cx, y:cy, fixed:true, r:16}]; const idx = {me:0};
+    cs.forEach((c, i) => { const ang = (i / n) * Math.PI * 2; idx[c.id] = nodes.length; nodes.push({id:c.id, c, x:cx + Math.cos(ang) * W * .32, y:cy + Math.sin(ang) * H * .32, r:7 + Math.min(10, (c.meetings || []).filter(m => m.status === 'done').length * 2.5)}); });
     const edges = cs.map(c => [c.introducedBy && idx[c.introducedBy] != null ? idx[c.introducedBy] : 0, idx[c.id]]);
-    const L = Math.max(70, Math.min(W, H) / (cs.length > 12 ? 5 : 3.6));
-    for (let it = 0; it < 320; it++) {
-      const a = .9 * (1 - it / 320) + .05;
-      for (let i = 1; i < nodes.length; i++) for (let j = 0; j < nodes.length; j++) { if (i === j) continue; const p = nodes[i], q = nodes[j]; const dx = p.x - q.x, dy = p.y - q.y, d2 = dx * dx + dy * dy || 1; const f = 2600 / d2; const d = Math.sqrt(d2); p.x += dx / d * f * a; p.y += dy / d * f * a; }
-      edges.forEach(([u, v]) => { const p = nodes[u], q = nodes[v]; const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1; const f = (d - L) * .05 * a; if (!p.fixed) { p.x += dx / d * f; p.y += dy / d * f; } q.x -= dx / d * f; q.y -= dy / d * f; });
-      for (let i = 1; i < nodes.length; i++) { const p = nodes[i]; p.x += (W / 2 - p.x) * .004; p.y += (H / 2 - p.y) * .004; p.x = Math.max(30, Math.min(W - 30, p.x)); p.y = Math.max(24, Math.min(H - 30, p.y)); }
+    const k = Math.sqrt((W * H) / (n + 1)) * 0.42;
+    let temp = Math.min(W, H) / 6;
+    for (let it = 0; it < 260; it++) {
+      const d = nodes.map(() => ({x:0, y:0}));
+      for (let i = 0; i < nodes.length; i++) for (let j = i + 1; j < nodes.length; j++) {
+        let dx = nodes[i].x - nodes[j].x, dy = nodes[i].y - nodes[j].y; let dist = Math.hypot(dx, dy) || .01;
+        const f = (k * k) / dist; dx /= dist; dy /= dist;
+        d[i].x += dx * f; d[i].y += dy * f; d[j].x -= dx * f; d[j].y -= dy * f;
+      }
+      edges.forEach(([u, v]) => { let dx = nodes[u].x - nodes[v].x, dy = nodes[u].y - nodes[v].y; const dist = Math.hypot(dx, dy) || .01; const f = (dist * dist) / k; dx /= dist; dy /= dist; d[u].x -= dx * f; d[u].y -= dy * f; d[v].x += dx * f; d[v].y += dy * f; });
+      for (let i = 1; i < nodes.length; i++) {
+        const p = nodes[i]; d[i].x += (cx - p.x) * .06 * k / 50; d[i].y += (cy - p.y) * .06 * k / 50;
+        const len = Math.hypot(d[i].x, d[i].y) || 1; const step = Math.min(len, temp);
+        p.x += d[i].x / len * step; p.y += d[i].y / len * step;
+        p.x = Math.max(60, Math.min(W - 60, p.x)); p.y = Math.max(30, Math.min(H - 40, p.y));
+      }
+      temp *= 0.985;
     }
-    const small = W < 520, gf = S.goalFilter;
+    const small = W < 520, gf = S.goalFilter, many = n > 40;
     const col = t => `var(--${{alum:'alum', client:'client', biz:'biz'}[t] || 'oth'})`;
-    const hc = k => `var(--${{warm:'warm', steady:'steady', cooling:'cool', cold:'cold'}[k] || 'mut'})`;
+    const hc = k2 => `var(--${{warm:'warm', steady:'steady', cooling:'cool', cold:'cold'}[k2] || 'mut'})`;
     let out = edges.map(([u, v]) => `<line x1="${nodes[u].x}" y1="${nodes[u].y}" x2="${nodes[v].x}" y2="${nodes[v].y}" stroke="var(--plane2)" stroke-width="${u === 0 ? 1.2 : 2}"/>`).join('');
-    out += `<circle cx="${W / 2}" cy="${H / 2}" r="16" fill="var(--hi)" stroke="var(--ink)" stroke-width="2"/><text x="${W / 2}" y="${H / 2 + 34}" text-anchor="middle" style="font-weight:700">You</text>`;
-    nodes.slice(1).forEach(n => { const c = n.c, h = health(c); const dim = gf && !(c.goals || []).includes(gf); const nm = small ? String(c.name).split(' ')[0] : c.name;
-      out += `<g class="node" data-act="open" data-id="${esc(c.id)}" opacity="${dim ? .25 : 1}"><circle cx="${n.x}" cy="${n.y}" r="${n.r + 4}" fill="none" stroke="${hc(h.k)}" stroke-width="2.5"/><circle cx="${n.x}" cy="${n.y}" r="${n.r}" fill="${col(c.type)}"/><title>${esc(c.name)}${c.company ? ' · ' + esc(c.company) : ''} · ${esc(h.l)}</title></g><text x="${n.x}" y="${n.y + n.r + 18}" text-anchor="middle" opacity="${dim ? .3 : 1}">${esc(nm)}</text>`; });
+    out += `<circle cx="${cx}" cy="${cy}" r="16" fill="var(--hi)" stroke="var(--ink)" stroke-width="2"/><text x="${cx}" y="${cy + 34}" text-anchor="middle" style="font-weight:700">You</text>`;
+    nodes.slice(1).forEach(nd => { const c = nd.c, h = health(c); const dim = gf && !(c.goals || []).includes(gf); const nm = small || many ? String(c.name).split(' ')[0] : c.name;
+      out += `<g class="node" data-act="open" data-id="${esc(c.id)}" opacity="${dim ? .25 : 1}"><circle cx="${nd.x}" cy="${nd.y}" r="${nd.r + 4}" fill="none" stroke="${hc(h.k)}" stroke-width="2.5"/><circle cx="${nd.x}" cy="${nd.y}" r="${nd.r}" fill="${col(c.type)}"/><title>${esc(c.name)}${c.company ? ' · ' + esc(c.company) : ''} · ${esc(h.l)}</title></g><text x="${nd.x}" y="${nd.y + nd.r + 18}" text-anchor="middle" opacity="${dim ? .3 : 1}">${esc(nm)}</text>`; });
     s.innerHTML = out;
   };
   graphRO = new ResizeObserver(draw); graphRO.observe(s);
@@ -424,6 +457,187 @@ function alumDialog(a) {
    <div class="foot">${a.id ? `<button type="button" class="btn ghost" style="color:var(--cold)" data-act="alumdel" data-a="${esc(a.id)}">Delete</button>` : ''}<button type="button" class="btn" data-act="close">Cancel</button><button class="btn pri">Save</button></div></form>`);
 }
 
+/* ---------- meetings: edit, reschedule, delete ---------- */
+function meetingDialog(id, mid) {
+  const c = contacts[id], m = (c.meetings || []).find(x => x.id === mid); if (!m) return;
+  const done = m.status === 'done';
+  dialog(`<h2>Edit chat with ${esc(c.name)}</h2><form data-form="medit" data-id="${esc(id)}" data-m="${esc(mid)}">
+   <div class="row"><div class="field"><label for="me-d">Date</label><input id="me-d" name="date" type="date" required value="${esc(m.date)}"></div><div class="field"><label for="me-t">Time</label><input id="me-t" name="time" type="time" value="${esc(m.time)}"></div><div class="field"><label for="me-u">Length</label><select id="me-u" name="dur">${[15, 30, 45, 60, 90].map(n => `<option ${(+m.dur || 30) === n ? 'selected' : ''}>${n}</option>`).join('')}</select></div></div>
+   <div class="field"><label for="me-l">Where</label><input id="me-l" name="location" value="${esc(m.location)}"></div>
+   ${done ? `<div class="field"><label for="me-n">Debrief notes</label><textarea id="me-n" name="debrief">${esc(m.debrief)}</textarea></div><div class="field"><label for="me-x">Next steps</label><input id="me-x" name="next" value="${esc(m.nextSteps)}"></div>` : ''}
+   <div class="foot"><button type="button" class="btn ghost" style="color:var(--cold);margin-right:auto" data-act="mdelask" data-id="${esc(id)}" data-m="${esc(mid)}">Delete chat</button><button type="button" class="btn" data-act="close">Cancel</button><button class="btn pri">Save</button></div></form>`);
+}
+function calendarFollowup(c, m, kind) {
+  const find = `<a class="btn" href="${esc(calSearch(c))}" target="_blank" rel="noopener">1. Find the old event ↗</a>`;
+  if (kind === 'deleted') return dialog(`<h2>Chat deleted</h2><p>If it was on your Google Calendar, remove it there too. UConnect can't change events already in your calendar.</p><div class="foot">${find}<button class="btn pri" data-act="close">Done</button></div>`);
+  dialog(`<h2>Update your calendar</h2><p>The chat with ${esc(c.name)} is now <strong>${esc(fmtD(m.date))}${m.time ? ' at ' + esc(fmtT(m.time)) : ''}</strong>. UConnect can't change events already in your Google Calendar, so delete the old one and add the new time.</p><div class="foot">${find}<a class="btn pri" href="${esc(gcalLink(meetEvent(c, m)))}" target="_blank" rel="noopener">2. Add the new time ↗</a><button class="btn ghost" data-act="close">Skip</button></div>`);
+}
+async function submitMeeting(f) {
+  const fd = Object.fromEntries(new FormData(f)); const id = f.dataset.id, mid = f.dataset.m;
+  const before = {...contacts[id].meetings.find(x => x.id === mid)};
+  await mutate(id, c => { const m = c.meetings.find(x => x.id === mid); if (!m) return; m.date = fd.date; m.time = fd.time || ''; m.dur = +fd.dur || 30; m.location = String(fd.location || '').trim(); if (m.status === 'done') { m.debrief = String(fd.debrief || ''); m.nextSteps = String(fd.next || ''); } });
+  const after = contacts[id].meetings.find(x => x.id === mid);
+  const moved = before.date !== after.date || (before.time || '') !== after.time || (+before.dur || 30) !== after.dur || (before.location || '') !== after.location;
+  if (after.status !== 'done' && moved) calendarFollowup(contacts[id], after, 'moved'); else { closeDlg(); toast('Chat updated'); }
+}
+
+/* ---------- CSV / spreadsheet parsing ---------- */
+function parseTable(text) {
+  text = String(text || '').replace(/^﻿/, '');
+  const firstLine = text.split(/\r?\n/).find(l => l.trim()) || '';
+  const delim = firstLine.includes('\t') && !firstLine.includes(',') ? '\t' : (firstLine.split('\t').length > firstLine.split(',').length ? '\t' : ',');
+  const rows = []; let row = [], cell = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) { if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += ch; }
+    else if (ch === '"' && cell === '') q = true;
+    else if (ch === delim) { row.push(cell); cell = ''; }
+    else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
+    else cell += ch;
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+  return rows.map(r => r.map(x => x.trim())).filter(r => r.some(Boolean));
+}
+function tableObjects(rows, needs) {
+  const hi = rows.findIndex(r => needs.some(n => r.map(x => x.toLowerCase()).includes(n)));
+  if (hi < 0) return null;
+  const head = rows[hi].map(h => h.toLowerCase().replace(/[^a-z]/g, ''));
+  return rows.slice(hi + 1).map(r => { const o = {}; head.forEach((h, i) => { o[h] = r[i] || ''; }); return o; });
+}
+const pick = (o, keys) => { for (const k of keys) if (o[k]) return o[k]; return ''; };
+let pendingImport = null;
+
+/* ---------- LinkedIn import, export ---------- */
+function importLinkedInDialog() {
+  pendingImport = null;
+  dialog(`<h2>Import LinkedIn connections</h2>
+   <p class="hint" style="margin-top:-6px">Bring your LinkedIn connections into UConnect so you can prep for and track any of them.</p>
+   <ol class="hint" style="font-size:14px;line-height:1.6;padding-left:20px"><li>On LinkedIn, click <strong>Me</strong> → <strong>Settings &amp; Privacy</strong> → <strong>Data privacy</strong> → <strong>Get a copy of your data</strong>.</li><li>Choose <strong>Connections</strong> only and click <strong>Request archive</strong>. LinkedIn emails you a download link, usually within about 10 minutes.</li><li>Download it, open the zip, and choose the <strong>Connections.csv</strong> file below.</li></ol>
+   <div class="field"><label for="li-file">Connections.csv</label><input id="li-file" type="file" accept=".csv,text/csv"></div>
+   <div id="li-preview"></div>
+   <div class="foot"><button type="button" class="btn" data-act="close">Cancel</button><button type="button" class="btn pri" id="li-go" data-act="importgo" disabled>Import</button></div>`);
+}
+function previewLinkedIn(text) {
+  const objs = tableObjects(parseTable(text), ['first name', 'firstname']);
+  const box = $('#li-preview'), go = $('#li-go');
+  if (!objs) { box.innerHTML = `<div class="banner err">That file doesn't look like LinkedIn's Connections.csv. It needs "First Name" and "Last Name" columns.</div>`; go.disabled = true; return; }
+  const have = new Set(list().map(c => c.name.toLowerCase()));
+  const people = objs.map(o => ({name:(pick(o, ['firstname']) + ' ' + pick(o, ['lastname'])).trim(), company:pick(o, ['company']), role:pick(o, ['position', 'title']), email:pick(o, ['emailaddress', 'email']), linkedin:https(pick(o, ['url', 'profileurl'])), connected:pick(o, ['connectedon'])})).filter(p => p.name);
+  const fresh = people.filter(p => !have.has(p.name.toLowerCase()));
+  pendingImport = {kind:'linkedin', rows:fresh};
+  box.innerHTML = `<div class="banner">Found ${plural(people.length, 'connection')}. ${plural(fresh.length, 'new contact')} will be added${people.length - fresh.length ? `; ${people.length - fresh.length} already in UConnect will be skipped` : ''}.</div>
+   <div class="field"><label for="li-type">Add them as</label><select id="li-type">${Object.entries(TYPES).map(([k, v]) => `<option value="${k}" ${k === 'other' ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></div>
+   <p class="hint">Imported people show in People and Club search, but not on your network map until you have a chat with them.</p>`;
+  go.disabled = !fresh.length; go.textContent = fresh.length ? 'Import ' + plural(fresh.length, 'contact') : 'Nothing new to import';
+}
+async function runLinkedInImport() {
+  const rows = (pendingImport && pendingImport.rows) || []; if (!rows.length) return;
+  const type = ($('#li-type') || {}).value || 'other'; const go = $('#li-go'); go.disabled = true;
+  const now = new Date().toISOString(); const made = [];
+  rows.forEach(p => { const id = uidGen('c-'); const data = {name:p.name, company:p.company, role:p.role, email:p.email, linkedin:p.linkedin, type, notes:p.connected ? 'LinkedIn connection since ' + p.connected + '.' : 'Imported from LinkedIn.', goals:[], asks:[], meetings:[], cadence:42, createdAt:Date.now(), briefStatus:'idle', source:'linkedin'}; made.push({id, owner:me.user.id, data, shared:false, updated_at:now}); });
+  for (let i = 0; i < made.length; i += 200) {
+    go.textContent = 'Importing ' + Math.min(i + 200, made.length) + ' of ' + made.length + '…';
+    const { error } = await sb.from('contacts').upsert(made.slice(i, i + 200));
+    if (error) { toast("Import stopped: " + error.message); break; }
+    made.slice(i, i + 200).forEach(r => { contacts[r.id] = {...r.data, id:r.id, shared:false}; });
+  }
+  pendingImport = null; closeDlg(); S.view = 'people'; S.sel = null; history.replaceState(null, '', '#people'); render(); toast('Imported ' + plural(made.length, 'contact'));
+}
+function download(name, text, type) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], {type})); a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+const csvCell = v => { const t = String(v ?? ''); return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+function exportDialog() {
+  dialog(`<h2>Download your data</h2><p>Keep a copy of your network, or open it in Excel or Google Sheets.</p>
+   <div class="foot" style="justify-content:flex-start"><button class="btn pri" data-act="exportcsv">Spreadsheet (.csv)</button><button class="btn" data-act="exportjson">Full backup (.json)</button></div>
+   <p class="hint">The spreadsheet has one row per contact. The backup also includes briefs, chats, asks and goals.</p><div class="foot"><button class="btn ghost" data-act="close">Close</button></div>`);
+}
+function exportCSV() {
+  const head = ['Name', 'Company', 'Role', 'Type', 'Email', 'LinkedIn', 'Health', 'Last talked', 'Next chat', 'Chats done', 'Open asks', 'Goals', 'Shared with club', 'Notes'];
+  const rows = list().map(c => { const u = upcoming(c)[0]; return [c.name, c.company, c.role, TYPES[c.type] || '', c.email, c.linkedin, health(c).l, c.lastContact || '', u ? u.date : '', (c.meetings || []).filter(m => m.status === 'done').length, (c.asks || []).filter(a => !a.done).map(a => a.type + ': ' + a.text).join('; '), (c.goals || []).map(goalName).filter(Boolean).join('; '), c.shared ? 'Yes' : 'No', c.notes]; });
+  download('uconnect-contacts-' + today() + '.csv', '﻿' + [head, ...rows].map(r => r.map(csvCell).join(',')).join('\r\n'), 'text/csv'); toast('Spreadsheet downloaded');
+}
+function exportJSON() { download('uconnect-backup-' + today() + '.json', JSON.stringify({exported:new Date().toISOString(), email:me.email, about:settings.about, goals:settings.goals, contacts:list()}, null, 2), 'application/json'); toast('Backup downloaded'); }
+
+/* ---------- officers: alumni spreadsheet import ---------- */
+function importAlumniDialog() {
+  pendingImport = null;
+  dialog(`<h2>Import alumni from a spreadsheet</h2>
+   <p class="hint" style="margin-top:-6px">The first row must be column names. UConnect looks for: <strong>Name</strong> (or First name + Last name), <strong>Firm</strong> or Company, <strong>Role</strong> or Title, <strong>Class</strong> or Grad year, <strong>LinkedIn</strong>, <strong>Email</strong>, <strong>Notes</strong>. Other columns are ignored.</p>
+   <div class="field"><label for="al-file">Upload a .csv file (in Excel: File → Save As → CSV; in Google Sheets: File → Download → .csv)</label><input id="al-file" type="file" accept=".csv,.tsv,.txt,text/csv"></div>
+   <div class="field"><label for="al-paste">Or copy the cells, header row included, and paste them here</label><textarea id="al-paste" placeholder="Name&#9;Firm&#9;Role&#9;Class"></textarea></div>
+   <div id="al-preview"></div>
+   <div class="foot"><button type="button" class="btn" data-act="close">Cancel</button><button type="button" class="btn pri" id="al-go" data-act="alumgo" disabled>Import</button></div>`);
+}
+function previewAlumni(text) {
+  const box = $('#al-preview'), go = $('#al-go');
+  const objs = tableObjects(parseTable(text), ['name', 'full name', 'first name', 'firstname']);
+  if (!objs) { box.innerHTML = text.trim() ? `<div class="banner err">Couldn't find a header row with a Name column.</div>` : ''; go.disabled = true; return; }
+  const have = new Set(alumni.map(a => (a.name + '|' + (a.company || '')).toLowerCase()));
+  const all = objs.map(o => ({name:pick(o, ['name', 'fullname']) || (pick(o, ['firstname']) + ' ' + pick(o, ['lastname'])).trim(), company:pick(o, ['firm', 'company', 'employer', 'organization']), role:pick(o, ['role', 'title', 'position', 'jobtitle']), grad_year:pick(o, ['class', 'classyear', 'gradyear', 'graduationyear', 'year']), linkedin:https(pick(o, ['linkedin', 'linkedinurl', 'url', 'profile'])), email:pick(o, ['email', 'emailaddress']), notes:pick(o, ['notes', 'note', 'comments'])})).filter(a => a.name);
+  const fresh = all.filter(a => !have.has((a.name + '|' + a.company).toLowerCase()));
+  pendingImport = {kind:'alumni', rows:fresh};
+  box.innerHTML = `<div class="banner">Found ${plural(all.length, 'alum', 'alumni')}. ${plural(fresh.length, 'new entry', 'new entries')}${all.length - fresh.length ? `; ${all.length - fresh.length} already in the directory will be skipped` : ''}.</div>${fresh.length ? `<table class="stack"><thead><tr><th>Name</th><th>Firm</th><th>Role</th><th>Class</th></tr></thead><tbody>${fresh.slice(0, 5).map(a => `<tr><td>${esc(a.name)}</td><td>${esc(a.company)}</td><td>${esc(a.role)}</td><td>${esc(a.grad_year)}</td></tr>`).join('')}</tbody></table>${fresh.length > 5 ? `<p class="hint">…and ${fresh.length - 5} more.</p>` : ''}` : ''}`;
+  go.disabled = !fresh.length; go.textContent = fresh.length ? 'Import ' + plural(fresh.length, 'alum', 'alumni') : 'Nothing new to import';
+}
+async function runAlumniImport() {
+  const rows = (pendingImport && pendingImport.rows) || []; if (!rows.length) return;
+  const go = $('#al-go'); go.disabled = true; let n = 0;
+  for (let i = 0; i < rows.length; i += 200) {
+    const { error } = await sb.from('alumni').insert(rows.slice(i, i + 200).map(a => ({...a, added_by:me.user.id, added_by_email:me.email})));
+    if (error) { toast('Import stopped: ' + error.message); break; }
+    n += Math.min(200, rows.length - i);
+  }
+  pendingImport = null; closeDlg(); toast('Added ' + plural(n, 'alum', 'alumni') + ' to the directory'); reloadClub();
+}
+
+/* ---------- intro requests ---------- */
+function introDialog(contactId) {
+  const l = links.find(x => x.contact_id === contactId); if (!l) return;
+  const first = String(l.owner_name || l.owner_email).split(' ')[0];
+  dialog(`<h2>Ask ${esc(first)} for an intro</h2><p class="hint" style="margin-top:-6px">${esc(first)} will see your request on their Club network page and can accept or decline.</p>
+   <form data-form="introreq" data-c="${esc(contactId)}"><div class="field"><label for="ir-m">Message to ${esc(first)}</label><textarea id="ir-m" name="message" required style="min-height:140px">Hi ${esc(first)}! I saw you know ${esc(l.name)}${l.company ? ' at ' + esc(l.company) : ''}. I'm interested in ${esc(l.company || 'their work')} and would really appreciate an intro if you're comfortable with it. Happy to send a short blurb about me to forward.</textarea></div>
+   <div class="foot"><button type="button" class="btn" data-act="close">Cancel</button><button class="btn pri">Send request</button></div></form>`);
+}
+async function submitIntro(f) {
+  const l = links.find(x => x.contact_id === f.dataset.c); if (!l) return;
+  const row = {requester:me.user.id, requester_email:me.email, requester_name:me.name, owner:l.owner, owner_email:l.owner_email, owner_name:l.owner_name, contact_id:l.contact_id, contact_name:l.name, company:l.company, message:String(new FormData(f).get('message') || '').trim(), status:'pending'};
+  const { error } = await sb.from('intro_requests').insert(row);
+  if (error) return toast("Couldn't send: " + error.message);
+  const first = String(l.owner_name || l.owner_email).split(' ')[0];
+  dialog(`<h2>Request sent</h2><p>${esc(first)} will see it the next time they open UConnect. Want to give them a heads-up?</p><div class="foot"><a class="btn" target="_blank" rel="noopener" href="${esc(gmailLink(l.owner_email, 'Intro request on UConnect', 'Hey ' + first + ',\n\nI just sent you an intro request on UConnect for ' + l.name + '. No pressure at all, thanks for considering it!\n\n' + SITE + '#club\n\n' + me.first))}">Email ${esc(first)} ↗</a><button class="btn pri" data-act="close">Done</button></div>`);
+  reloadClub();
+}
+async function setIntro(id, status, response) {
+  const patch = {status, updated_at:new Date().toISOString()}; if (response != null) patch.response = response;
+  const { error } = await sb.from('intro_requests').update(patch).eq('id', id);
+  if (error) return toast("Couldn't update: " + error.message);
+  const r = intros.find(x => x.id === id); if (r) Object.assign(r, patch); render();
+}
+function introEmail(r) {
+  const c = contacts[r.contact_id]; const cf = String(r.contact_name).split(' ')[0]; const rf = String(r.requester_name || r.requester_email).split(' ')[0];
+  return gmailLink(c && c.email ? c.email : '', 'Intro: ' + r.contact_name + ' <> ' + (r.requester_name || rf), 'Hi ' + cf + ',\n\nI\'d like to introduce you to ' + (r.requester_name || rf) + ', a fellow member of UConsulting at UCLA who is interested in ' + (r.company || 'your work') + '. I think you two would have a great conversation.\n\n' + rf + ', meet ' + cf + '. I\'ll let you take it from here!\n\nBest,\n' + me.first, r.requester_email);
+}
+const ISTAT = {pending:'Waiting for a reply', accepted:'Accepted', declined:'Declined', done:'Intro made'};
+function vIntros() {
+  const mine = intros.filter(r => r.owner === me.user.id && r.status !== 'done' && r.status !== 'declined');
+  const sent = intros.filter(r => r.requester === me.user.id);
+  if (!mine.length && !sent.length) return '';
+  return `<section class="sec"><h2>Intro requests</h2>
+   ${mine.length ? `<h3>For you to handle</h3>${mine.map(r => `<div class="card"><p style="margin:0 0 6px"><strong>${esc(r.requester_name || r.requester_email)}</strong> would like an intro to <strong>${esc(r.contact_name)}</strong>${r.company ? ' at ' + esc(r.company) : ''}.</p>${r.message ? `<p class="meta" style="margin:0 0 10px;white-space:pre-wrap">${esc(r.message)}</p>` : ''}
+     <div style="display:flex;gap:8px;flex-wrap:wrap">${r.status === 'pending' ? `<button class="btn sm pri" data-act="introaccept" data-r="${esc(r.id)}">Accept</button><button class="btn sm" data-act="introdecline" data-r="${esc(r.id)}">Decline</button>` : `<a class="btn sm pri" target="_blank" rel="noopener" href="${esc(introEmail(r))}">Draft intro email ↗</a><button class="btn sm" data-act="introdone" data-r="${esc(r.id)}">Mark intro made</button>`}<a class="btn sm ghost" target="_blank" rel="noopener" href="${esc(gmailLink(r.requester_email, 'Your intro request: ' + r.contact_name, ''))}">Email ${esc(String(r.requester_name || r.requester_email).split(' ')[0])} ↗</a></div></div>`).join('')}` : ''}
+   ${sent.length ? `<h3>Your requests</h3><ul class="mini">${sent.map(r => `<li><span><strong>${esc(r.contact_name)}</strong>${r.company ? ' · ' + esc(r.company) : ''}<br><span class="meta">Asked ${esc(r.owner_name || r.owner_email)}${r.response ? ' · "' + esc(r.response) + '"' : ''}</span></span><span style="display:flex;gap:8px;align-items:center"><span class="chip"><span class="dot ${r.status === 'done' || r.status === 'accepted' ? 'h-warm' : r.status === 'declined' ? 'h-cold' : 'h-new'}"></span>${esc(ISTAT[r.status] || r.status)}</span>${r.status === 'pending' ? `<button class="btn sm ghost" data-act="introcancel" data-r="${esc(r.id)}">Cancel</button>` : ''}</span></li>`).join('')}</ul>` : ''}
+  </section>`;
+}
+
+/* ---------- officers: AI setting ---------- */
+async function setModel(v) {
+  const { error } = await sb.from('app_settings').upsert({key:'model', value:v, updated_at:new Date().toISOString()});
+  if (error) { toast("Couldn't change the setting: " + error.message); return; }
+  appSettings.model = v; render(); toast(v === 'economy' ? 'Briefs now use Economy mode' : 'Briefs now use Standard mode');
+}
+
 /* ---------- events ---------- */
 document.addEventListener('click', async e => {
   const t = e.target.closest('[data-act]'); if (!t) return; const a = t.dataset.act, id = t.dataset.id;
@@ -454,6 +668,21 @@ document.addEventListener('click', async e => {
   else if (a === 'gdel') { const g = t.dataset.g; settings.goals = settings.goals.filter(x => x.id !== g); saveSettings(); }
   else if (a === 'settings') settingsDialog();
   else if (a === 'firm') { e.preventDefault(); S.view = 'club'; S.sel = null; S.fq = t.dataset.f || ''; history.replaceState(null, '', '#club'); render(); window.scrollTo(0, 0); }
+  else if (a === 'medit') meetingDialog(id, t.dataset.m);
+  else if (a === 'mdelask') { const c = contacts[id], m = c.meetings.find(x => x.id === t.dataset.m); dialog(`<h2>Delete this chat?</h2><p>The ${esc(fmtD(m.date))} chat with ${esc(c.name)}${m.debrief ? ' and its debrief notes' : ''} will be removed. This can't be undone.</p><div class="foot"><button class="btn" data-act="close">Cancel</button><button class="btn pri" style="background:var(--cold);border-color:var(--cold)" data-act="mdelgo" data-id="${esc(id)}" data-m="${esc(m.id)}">Delete chat</button></div>`); }
+  else if (a === 'mdelgo') { const c = contacts[id], m = c.meetings.find(x => x.id === t.dataset.m); const wasUpcoming = m && m.status !== 'done' && mDate(m) >= new Date(); await mutate(id, x => { x.meetings = x.meetings.filter(y => y.id !== t.dataset.m); }); if (wasUpcoming) calendarFollowup(contacts[id], m, 'deleted'); else { closeDlg(); toast('Chat deleted'); } }
+  else if (a === 'importli') importLinkedInDialog();
+  else if (a === 'importgo') runLinkedInImport();
+  else if (a === 'export') exportDialog();
+  else if (a === 'exportcsv') exportCSV();
+  else if (a === 'exportjson') exportJSON();
+  else if (a === 'alumimport') importAlumniDialog();
+  else if (a === 'alumgo') runAlumniImport();
+  else if (a === 'introreq') introDialog(t.dataset.c);
+  else if (a === 'introaccept') setIntro(t.dataset.r, 'accepted');
+  else if (a === 'introdone') { await setIntro(t.dataset.r, 'done'); toast('Marked as made. Nice work.'); }
+  else if (a === 'introdecline') dialog(`<h2>Decline this intro?</h2><form data-form="introdecline" data-r="${esc(t.dataset.r)}"><div class="field"><label for="idn">Optional note (they'll see it)</label><input id="idn" name="note" placeholder="e.g. I don't know them well enough to make an intro"></div><div class="foot"><button type="button" class="btn" data-act="close">Cancel</button><button class="btn pri">Decline</button></div></form>`);
+  else if (a === 'introcancel') { const { error } = await sb.from('intro_requests').delete().eq('id', t.dataset.r); if (error) toast("Couldn't cancel: " + error.message); else { intros = intros.filter(x => x.id !== t.dataset.r); render(); toast('Request cancelled'); } }
   else if (a === 'alumadd') alumDialog();
   else if (a === 'alumedit') alumDialog(alumni.find(x => x.id === t.dataset.a));
   else if (a === 'alumnet') { const al = alumni.find(x => x.id === t.dataset.a); addDialog({name:al.name, company:al.company, role:al.role, email:al.email, linkedin:al.linkedin, notes:'UConsulting alum' + (al.grad_year ? ', class of ' + al.grad_year : '') + (al.notes ? '. ' + al.notes : '')}); }
@@ -464,6 +693,9 @@ document.addEventListener('submit', async e => {
   const f = e.target; e.preventDefault(); const k = f.dataset.form;
   if (k === 'quick') { const v = $('#qname').value.trim(); const [n, ...co] = v.split(','); addDialog({name:n.trim(), company:co.join(',').trim()}); }
   else if (k === 'add') submitAdd(f);
+  else if (k === 'medit') submitMeeting(f);
+  else if (k === 'introreq') submitIntro(f);
+  else if (k === 'introdecline') { closeDlg(); setIntro(f.dataset.r, 'declined', String(new FormData(f).get('note') || '').trim() || null); }
   else if (k === 'debrief') submitDebrief(f);
   else if (k === 'ask') { const fd = Object.fromEntries(new FormData(f)); mutate(f.dataset.id, c => { c.asks = (c.asks || []).concat({type:fd.type, text:String(fd.text), done:false, date:today()}); }); }
   else if (k === 'goal') { const fd = Object.fromEntries(new FormData(f)); settings.goals = settings.goals.concat({id:uidGen('g-'), name:String(fd.name).trim(), deadline:fd.deadline || ''}); saveSettings(); }
@@ -491,14 +723,29 @@ document.addEventListener('input', e => {
   if (t.id === 'fsearch') { S.fq = t.value; render(); return; }
   if (t.id === 'f-name' || t.id === 'f-co') { const sl = searchLinks($('#f-name') && $('#f-name').value, $('#f-co') && $('#f-co').value); const x = $('#sl-li'), y = $('#sl-g'); if (x) x.href = sl.li; if (y) y.href = sl.g; }
   const f = t.closest && t.closest('form[data-form="draft"]'); if (f) { const g = $('#gm-link'); if (g) g.href = gmailLink(f.to.value, f.subject.value, f.body.value); }
+  if (t.id === 'al-paste') { previewAlumni(t.value); return; }
+  if (t.dataset && t.dataset.blur) {
+    const k = t.dataset.blur, id = t.dataset.id, v = t.value.trim();
+    if (k === 'name' && v) { const h = $('#ph-name'); if (h) h.textContent = v; }
+    if (k === 'company' || k === 'role') { const sub = $('#ph-sub'); if (sub) sub.textContent = [k === 'role' ? v : (contacts[id] || {}).role, k === 'company' ? v : (contacts[id] || {}).company].filter(Boolean).join(' at '); }
+    const key = id + '|' + k; clearTimeout(autoTimers[key]);
+    autoTimers[key] = setTimeout(() => { delete autoTimers[key]; quietSave(id, k, v); }, 700);
+    autoFlush[key] = () => quietSave(id, k, v);
+  }
 });
+const autoTimers = {}, autoFlush = {};
+function flushAutosave() { Object.keys(autoTimers).forEach(key => { clearTimeout(autoTimers[key]); delete autoTimers[key]; if (autoFlush[key]) autoFlush[key](); }); }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushAutosave(); });
+window.addEventListener('pagehide', flushAutosave);
 document.addEventListener('change', async e => {
   const t = e.target;
   if (t.id === 'gfilter') { S.goalFilter = t.value; render(); return; }
+  if (t.id === 'li-file' || t.id === 'al-file') { const file = t.files && t.files[0]; if (!file) return; if (file.size > 5e6) { toast('That file is too large (over 5 MB).'); return; } const text = await file.text(); if (t.id === 'li-file') previewLinkedIn(text); else { const pa = $('#al-paste'); if (pa) pa.value = ''; previewAlumni(text); } return; }
+  if (t.dataset.chg === 'model') { setModel(t.value); return; }
   if (t.dataset.chg === 'mrole') { const { error } = await sb.from('members').update({role:t.value}).eq('email', t.dataset.e); if (error) toast("Couldn't change role: " + error.message); else { const m = members.find(x => x.email === t.dataset.e); if (m) m.role = t.value; stats = null; toast('Role updated'); } return; }
   if (t.dataset.chg) { const k = t.dataset.chg; const v = k === 'cadence' ? +t.value : t.value; mutate(t.dataset.id, c => { c[k] = v; }); }
 });
-document.addEventListener('focusout', e => { const t = e.target; if (t.dataset && t.dataset.blur) { const k = t.dataset.blur, id = t.dataset.id; if (contacts[id] && (contacts[id][k] || '') !== t.value.trim()) mutate(id, c => { c[k] = t.value.trim(); }); } });
+document.addEventListener('focusout', e => { const t = e.target; if (t.dataset && t.dataset.blur) { const key = t.dataset.id + '|' + t.dataset.blur; if (autoTimers[key]) { clearTimeout(autoTimers[key]); delete autoTimers[key]; quietSave(t.dataset.id, t.dataset.blur, t.value.trim()); } } });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#layer').innerHTML) closeDlg(); });
 window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (VIEWS.includes(v)) { S.view = v; S.sel = null; if (v === 'officers') stats = null; render(); } });
 boot();
