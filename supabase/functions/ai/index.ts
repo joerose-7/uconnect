@@ -105,7 +105,7 @@ Deno.serve(async (req) => {
       });
       resp = await r.json();
       if (r.status === 401 && authMode === 0) { authMode = 1; i--; continue; }
-      if (!r.ok) return json({ error: "The AI service returned an error: " + (resp?.error?.message ?? r.status) }, 502);
+      if (!r.ok) return json({ error: "The AI service returned an error: " + (resp?.error?.message ?? r.status) + (r.status === 401 ? ` (saved key looks like ${key.slice(0, 14)}...${key.slice(-4)}, ${key.length} characters)` : "") }, 502);
       searches += resp?.usage?.server_tool_use?.web_search_requests ?? 0;
       assistant = assistant.concat(resp.content ?? []);
       if (resp.stop_reason !== "pause_turn") break;
