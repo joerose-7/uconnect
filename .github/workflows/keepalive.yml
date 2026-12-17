@@ -1,0 +1,28 @@
+# Keeps the free Supabase project from pausing (it pauses after about a week with no
+# activity, e.g. over winter break). Once a day it calls the database's keepalive()
+# function, which also marks intro requests with no reply after 30 days as expired.
+# Free on GitHub. To test it: Actions tab -> "Keep Supabase awake" -> Run workflow.
+name: Keep Supabase awake
+
+on:
+  schedule:
+    - cron: "17 15 * * *"  # every day at 15:17 UTC (7:17 AM in LA, 8:17 during daylight time)
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ping the database
+        run: |
+          # Read the public address and public (anon) key from config.js, the same ones the website uses.
+          URL=$(node -e "global.window={}; require('./config.js'); console.log(window.UC_CONFIG.supabaseUrl)")
+          KEY=$(node -e "global.window={}; require('./config.js'); console.log(window.UC_CONFIG.supabaseAnonKey)")
+          curl --fail-with-body -sS --retry 3 --retry-delay 20 \
+            -X POST "$URL/rest/v1/rpc/keepalive" \
+            -H "apikey: $KEY" -H "Authorization: Bearer $KEY" \
+            -H "Content-Type: application/json" -d '{}'
+          echo
